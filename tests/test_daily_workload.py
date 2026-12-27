@@ -146,6 +146,65 @@ class DailyWorkloadTests(unittest.TestCase):
             self.assertIn("offline fixture", err)
             self.assertTrue((parent / "second" / "scenario_resolved.json").is_file())
 
+    def test_abba_rejects_existing_parent_before_setup(self) -> None:
+        import argparse
+
+        with tempfile.TemporaryDirectory() as td:
+            parent = Path(td) / "prior"
+            child = parent / "01_A_A"
+            child.mkdir(parents=True)
+            (child / "report.json").write_bytes(b'{"tag":"old"}')
+            (parent / "abba_report.json").write_bytes(b"original aggregate")
+            (parent / "abba_summary.md").write_bytes(b"original summary")
+            (Path(td) / "empty").mkdir()
+            (Path(td) / "file").write_bytes(b"original file")
+
+            def files():
+                return {p.relative_to(td): p.read_bytes() for p in Path(td).rglob("*") if p.is_file()}
+
+            original = files()
+            for tag in ("empty", "file", "prior"):
+                args = argparse.Namespace(
+                    tag=tag, out_dir=td, pairs=1, a_name="A", b_name="B", a_cmd="fixture-a", b_cmd="fixture-b",
+                    allow_diff_key=[], no_serial=True, host=None, no_lease=False, lease_wait=0, strict=False,
+                )
+                with (
+                    self.subTest(tag=tag),
+                    mock.patch.object(dw_mod, "DeviceLease") as lease,
+                    mock.patch.object(dw_mod, "_apply_variant_cmd") as setup,
+                    mock.patch.object(dw_mod, "time"),
+                    mock.patch.object(dw_mod, "cmd_run_or_watch", return_value=2) as run,
+                    mock.patch.object(sys, "stderr", new_callable=io.StringIO) as err,
+                ):
+                    self.assertEqual(dw_mod.cmd_abba(args), 2)
+                    self.assertEqual(files(), original)
+                    lease.assert_not_called()
+                    setup.assert_not_called()
+                    run.assert_not_called()
+                    self.assertIn(str(Path(td) / tag), err.getvalue())
+                    self.assertIn("--tag", err.getvalue())
+
+    def test_abba_rejects_busy_even_with_report(self) -> None:
+        import argparse
+
+        def busy(ns, mode):
+            child = Path(ns.out_dir) / ns.tag
+            child.mkdir()
+            (child / "report.json").write_bytes(b'{"tag":"unusable"}')
+            return dw_mod.EXIT_BUSY
+
+        with tempfile.TemporaryDirectory() as td:
+            args = argparse.Namespace(
+                tag="fresh", out_dir=td, pairs=1, a_name="A", b_name="B", a_cmd="", b_cmd="",
+                allow_diff_key=[], no_lease=True, strict=False,
+            )
+            with mock.patch.object(dw_mod, "cmd_run_or_watch", side_effect=busy) as run, \
+                 mock.patch.object(dw_mod, "aggregate_abba_runs") as aggregate:
+                self.assertEqual(dw_mod.cmd_abba(args), dw_mod.EXIT_BUSY)
+                run.assert_called_once()
+                aggregate.assert_not_called()
+            self.assertFalse((Path(td) / "fresh" / "abba_report.json").exists())
+
     def test_serial_parsers(self) -> None:
         ss = parse_sys_snap(
             "[sys] snap: uptime_ms=1261799 battery_mv=4338 battery_ma=-3 tsens_max_c=44.4 cb3_fsr=0x400 smmu_err=0"
@@ -1435,25 +1494,13 @@ class DailyWorkloadTests(unittest.TestCase):
             bg_fail = dw_mod.wait_for_quiet_background(ctx_fail, 0.0, threading.Event())
             self.assertFalse(bg_fail["clean"])
 
-            # 6. OPEN-3 & OPEN-4: ABBA rejects one-sided --b-cmd AND rejects BUSY(75) with stale report.json!
+            # 6. OPEN-3: ABBA rejects one-sided --b-cmd.
             abba_ns = argparse.Namespace(
                 scenario="l1_fluency_micro", a_name="A", b_name="B", a_cmd="", b_cmd="ssh:echo b",
                 pairs=2, tag="t_onesided", out_dir=td, allow_diff_key=[], no_serial=True,
                 host="macos@fe80::1%en0", no_lease=True, lease_wait=5.0, strict=False,
             )
             self.assertEqual(dw_mod.cmd_abba(abba_ns), 2)
-
-            stale_dir = Path(td) / "t_stale" / "01_A_A"
-            stale_dir.mkdir(parents=True, exist_ok=True)
-            (stale_dir / "report.json").write_text('{"meta":{"tag":"old"}}\n', encoding="utf-8")
-            abba_stale = argparse.Namespace(
-                scenario="l1_fluency_micro", a_name="A", b_name="B", a_cmd="ssh:echo a", b_cmd="ssh:echo b",
-                pairs=1, tag="t_stale", out_dir=td, allow_diff_key=[], no_serial=True,
-                host="macos@fe80::1%en0", no_lease=True, lease_wait=5.0, strict=False,
-            )
-            with mock.patch.object(dw_mod, "_apply_variant_cmd"), mock.patch.object(dw_mod, "cmd_run_or_watch", return_value=dw_mod.EXIT_BUSY):
-                self.assertEqual(dw_mod.cmd_abba(abba_stale), dw_mod.EXIT_BUSY)
-                self.assertFalse((stale_dir / "report.json").exists())
 
         # 7. OPEN-2 + D4: Every built-in scenario JSON with 0<coord<=1 MUST set norm=True,
         #    and 60Hz Safari soak scenarios must not demand >60 fps wall-clock min_fps.
