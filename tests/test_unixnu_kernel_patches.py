@@ -206,6 +206,13 @@ class UniXnuKernelPatchTests(unittest.TestCase):
                 "thread->th_sched_bucket != TH_BUCKET_SHARE_DF || opd2515_amp_busy == 0",
                 "get_threadtask(thread) == kernel_task",
             ],
+            "0061-opd2515-prime-ui-guard.patch": [
+                "unsigned int opd2515_prime_ui_guard = 0;",
+                "unsigned int opd2515_prime_ui_hint = 0;",
+                "opd2515_prime_ui_active",
+                "opd2515_prime_ui_blocks",
+                "<= OPD2515_AMP_BUSY_ENTER",
+            ],
             "0050-opd2515-platform-sleep.patch": [
                 "arm64_platform_sleep_hook(TRUE);",
                 "arm_init_cpu(cpu_data_ptr, 0);",

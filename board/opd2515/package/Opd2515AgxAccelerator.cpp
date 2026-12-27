@@ -1549,7 +1549,7 @@ class AGXDeviceUserClient : public IOUserClient
 	IOReturn manifest(uint32_t method, const void * in, uint32_t inSize, void * out, uint32_t * outSize);
 	void scopedClean(const AGXSubmitView * s);
 	uint32_t watching_;             /* imports ever named by this client: none, and a submission has nothing to note */
-	void nameImport(uint64_t handle, uint32_t id);
+	IOReturn nameImport(uint64_t handle, uint32_t id);
 	void noteWrites(const AGXSubmitView * s, uint32_t fence);
 	/* KFIX (iceagx_impclean): on for this connection; submissions that cleaned imports, their pages, time, longest */
 	bool impclean_;
@@ -3428,7 +3428,10 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 		noteWrites(view, wrote);
 	}
 	if (named != 0) {
-		nameImport(named, surface);
+		IOReturn nr = nameImport(named, surface);
+		if (r == kIOReturnSuccess) {
+			r = nr;
+		}
 	}
 	agx_surface_unwatch(freedWatch);
 	if (drop != NULL) {
@@ -3442,38 +3445,47 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 }
 
 /* The client said which IOSurface an import is (Opd2515AgxSurface.h, parseName): from now on a CPU lock of it waits for what this
- * connection draws into it. Without lock_ held. A surface the client may not see, one with other memory than the import's, or no
- * room: as if it had not said it. */
-void
+ * connection draws into it. Without lock_ held. Returns an error if cpulock is off, the import span is invalid, watch table is
+ * full/mismatched/missing, or the BO vanished concurrently so userspace falls back to synchronous completion waits. */
+IOReturn
 AGXDeviceUserClient::nameImport(uint64_t handle, uint32_t id)
 {
 	opd2515_surface::Span import = {};
-	uint32_t watch, was;
+	uint32_t watch = 0, was = 0;
+	bool boLive = false;
 	AGXBo * bo;
 
-	if (agx_cpulock == 0) {
-		return;
+	const bool cpulockOn = (agx_cpulock != 0);
+	if (cpulockOn) {
+		IOLockLock(lock_);
+		bo = closed_ || stopped_ ? NULL : find(handle);
+		if (bo != NULL && bo->imported) {       /* (under lock_: its pages stay wired only as long as nobody frees it) */
+			import = opd2515_surface::spanOf(bo->bytes, [bo](uint64_t offset) { return agx_page_at(bo->memory, bo->from + offset); });
+		}
+		IOLockUnlock(lock_);
+		watch = import.bytes != 0 ? agx_surface_watch(getProvider(), id, task_, import) : 0;
+		if (watch != 0) {
+			was = watch;
+			IOLockLock(lock_);
+			bo = closed_ || stopped_ ? NULL : find(handle);         /* a handle never comes back: still the same memory */
+			if (bo != NULL) {
+				was = bo->watch;
+				bo->watch = watch;
+				watching_++;
+				boLive = true;
+			}
+			IOLockUnlock(lock_);
+			agx_surface_unwatch(was);               /* named twice, or gone in the meantime */
+		}
 	}
-	IOLockLock(lock_);
-	bo = closed_ || stopped_ ? NULL : find(handle);
-	if (bo != NULL && bo->imported) {       /* (under lock_: its pages stay wired only as long as nobody frees it) */
-		import = opd2515_surface::spanOf(bo->bytes, [bo](uint64_t offset) { return agx_page_at(bo->memory, bo->from + offset); });
+	switch (opd2515_surface::classifyNameImportOutcome(cpulockOn, import.bytes, watch, boLive)) {
+	case opd2515_surface::NameImportOutcome::kOk:           return kIOReturnSuccess;
+	case opd2515_surface::NameImportOutcome::kDisabled:     return kIOReturnUnsupported;
+	case opd2515_surface::NameImportOutcome::kBadImport:    return kIOReturnBadArgument;
+	case opd2515_surface::NameImportOutcome::kWatchRefused: return kIOReturnNoResources;
+	case opd2515_surface::NameImportOutcome::kBoGone:       return kIOReturnNotFound;
 	}
-	IOLockUnlock(lock_);
-	watch = import.bytes != 0 ? agx_surface_watch(getProvider(), id, task_, import) : 0;
-	if (watch == 0) {
-		return;
-	}
-	was = watch;
-	IOLockLock(lock_);
-	bo = closed_ || stopped_ ? NULL : find(handle);         /* a handle never comes back: still the same memory */
-	if (bo != NULL) {
-		was = bo->watch;
-		bo->watch = watch;
-		watching_++;
-	}
-	IOLockUnlock(lock_);
-	agx_surface_unwatch(was);               /* named twice, or gone in the meantime */
+	return kIOReturnError;
 }
 
 /* The surfaces the submission `fence` writes for certain: noted before the call returns to the client. Without lock_ held. */

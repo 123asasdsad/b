@@ -190,7 +190,7 @@ struct req { uint64_t utrd, ucd, at; uint32_t dw6, dw7, entries; uint8_t u[32]; 
 static struct req c_kept[32]; static uint32_t c_held;   // never answered, but the controller still has them: carried out six seconds later, unless it is stopped or told to forget
 static bool f_hold;                                     // answer nothing for now but the requests of a reset (slot 16)
 static uint64_t f_hold_lba;                             // answer no read or write behind this block for now
-static unsigned f_together, f_gather;                   // keep an answer back until so many commands are there (together: 40 ms at most; gather: once)
+static unsigned f_together, f_gather;                   // keep an answer back until so many commands are there (together: multi-block I/O only, 10 ms at most; gather: once)
 static uint64_t f_busy_until, f_busy_after, f_bad_lba = ~0ull;         // BUSY or TASK SET FULL until then, and so long after a reset; a block that cannot be read or written
 static int f_busy, f_ocs, f_mute, f_mute_after, f_op, f_nolink, f_nostop, f_noclear; static unsigned f_rate; static bool f_each; static uint32_t c_each;    // f_each: only reads and writes stay without an answer, and each group of 16 blocks once
 static uint32_t c_seed = 99u;
@@ -233,7 +233,7 @@ static void c_stop(void) {      // the controller off: every register and link a
     const uint32_t cap = R(REG_CAP), ver = R(REG_VER); memset(c_reg, 0, sizeof c_reg); memset(c_attr, 0, sizeof c_attr); R(REG_CAP) = cap; R(REG_VER) = ver;
     ++c_resets; c_pending = c_held = 0; c_ready = false; memset(c_wb, 0, sizeof c_wb); c_attention();
 }
-static void c_fetch(uint32_t slot, struct req *q); static void c_keep(uint32_t slot, const struct req *q) { c_kept[slot] = *q; c_kept[slot].at = mach_absolute_time() + 6000000000ull; c_held |= 1u << slot; }
+static void c_fetch(uint32_t slot, struct req *q); static unsigned c_multi_io(uint32_t mask); static void c_keep(uint32_t slot, const struct req *q) { c_kept[slot] = *q; c_kept[slot].at = mach_absolute_time() + 6000000000ull; c_held |= 1u << slot; }
 static uint32_t sim_rd32(vm_offset_t a) {
     if (a >= UNCACHED_VA) { uint32_t v; memcpy(&v, a_mem + (a - UNCACHED_VA), 4); return v; }
     if (a >= SMMU_VA && a < SMMU_VA + sizeof t_reg) { pthread_mutex_lock(&c_lock); const uint32_t v = t_reg[(a - SMMU_VA) / 4u]; pthread_mutex_unlock(&c_lock); return v; }
@@ -272,7 +272,7 @@ static void sim_wr32(vm_offset_t a, uint32_t v) {
     case REG_UTRLDBR:
         CHECK((R(REG_UTRLDBR) & v) == 0u, "slot %#x sent while it is busy", v);
         CHECK((R(REG_HCE) & 1u) && (R(REG_UTRLRSR) & 1u) && (R(REG_HCS) & HCS_DP), "request to a stopped controller"); CHECK((c_held & v) == 0u, "slot %#x sent again while the controller has its last request", v);
-        R(REG_UTRLDBR) |= v; c_pending |= v; if ((unsigned)__builtin_popcount(c_pending) > c_most) c_most = (unsigned)__builtin_popcount(c_pending);
+        R(REG_UTRLDBR) |= v; c_pending |= v; if (f_together != 0u) { const unsigned n = c_multi_io(c_pending); if (n > c_most) c_most = n; }
         pthread_cond_signal(&c_cond); break;
     default: R(a - IO_VA) = v;
     }
@@ -285,6 +285,14 @@ static void c_fetch(uint32_t slot, struct req *q) {
     q->utrd = (R(REG_UTRLBA) | ((uint64_t)R(REG_UTRLBAU) << 32)) + slot * 32u; q->ucd = in32(q->utrd + 16u) | ((uint64_t)in32(q->utrd + 20u) << 32);
     q->dw6 = in32(q->utrd + 24u); q->dw7 = in32(q->utrd + 28u); q->entries = q->dw7 & 0xffffu; CHECK(q->entries <= 64u, "%u entries", q->entries); dma_out(q->ucd, q->u, 32);
     for (uint32_t i = 0; i < q->entries; ++i) { const uint64_t e = q->ucd + (q->dw7 >> 16) * 4u + 16u * i; q->e[i].pa = in32(e) | ((uint64_t)in32(e + 4u) << 32); q->e[i].bytes = in32(e + 12u) + 1u; }
+}
+static unsigned c_multi_io(uint32_t mask) {     // pending multi-block READ(16)/WRITE(16); never stalls 1-block probes or admin/reset commands
+    unsigned n = 0;
+    for (uint32_t s = 0; s < 32u; ++s) if ((mask >> s) & 1u) {
+        struct req q; c_fetch(s, &q);
+        if (q.u[0] == 0x01u && (q.u[16] == 0x88u || q.u[16] == 0x8au) && cdb32(q.u + 26) > 1u) ++n;
+    }
+    return n;
 }
 static uint64_t c_lba(const struct req *q) { return ((uint64_t)cdb32(q->u + 18) << 32) | cdb32(q->u + 22); }
 static void c_data(const struct req *q, bool half) {    // READ(16) or WRITE(16); half: it gives up in the middle
@@ -348,9 +356,9 @@ static void *c_run(void *arg) {
             if (c_held || c_pending) pthread_cond_timedwait(&c_cond, &c_lock, &until); else pthread_cond_wait(&c_cond, &c_lock);
             c_late();
         }
-        if (c_most < f_together) {
-            struct timespec until; clock_gettime(CLOCK_REALTIME, &until); until.tv_nsec += 40000000; if (until.tv_nsec >= 1000000000) { until.tv_nsec -= 1000000000; ++until.tv_sec; }
-            while (c_pending && c_most < f_together && pthread_cond_timedwait(&c_cond, &c_lock, &until) == 0) {}
+        if (c_most < f_together && c_multi_io(may) == (unsigned)__builtin_popcount(may)) {
+            struct timespec until; clock_gettime(CLOCK_REALTIME, &until); until.tv_nsec += 10000000; if (until.tv_nsec >= 1000000000) { until.tv_nsec -= 1000000000; ++until.tv_sec; }
+            while (c_pending && c_most < f_together && c_multi_io(c_pending) == (unsigned)__builtin_popcount(c_pending) && pthread_cond_timedwait(&c_cond, &c_lock, &until) == 0) {}
             if ((may = c_may()) == 0u) continue;
         }
         uint32_t pick = rnd(&c_seed) % 32u; while (!((may >> pick) & 1u)) pick = (pick + 1u) % 32u;       // any order
@@ -541,8 +549,11 @@ static void s_old_ways(void) {  // recovery off: an error goes to the caller, an
     if (ctl("opd_ufs_direct", false, 0) == 1) CHECK((R(REG_UTRLDBR) | c_held) == 0u, "the controller still has the request");
     f_mute = 0; CHECK(sm8845_ufs_read_blocks(WIN_FIRST, 8u, p) == 0, "the next one works");
 }
-static void s_parallel(void) { uint8_t *p = buffer(5); c_most = 0; f_together = 2u; for (int i = 0; i < 20 && c_most < 2u; ++i) CHECK(sm8845_ufs_read_blocks(WIN_FIRST, 256u, p) == 0, "read"); CHECK(c_most >= 2u, "one command at a time"); }
-static void s_parallel_write(void) { uint8_t *p = buffer(5); c_most = 0; f_together = 2u; for (int i = 0; i < 20 && c_most < 2u; ++i) CHECK(sm8845_ufs_write_blocks(WIN_FIRST, 256u, p, 0) == 0, "write"); CHECK(c_most >= 2u, "one command at a time"); }
+static void set_together(unsigned n) { pthread_mutex_lock(&c_lock); c_most = 0; f_together = n; pthread_cond_signal(&c_cond); pthread_mutex_unlock(&c_lock); }
+static unsigned most_seen(void) { pthread_mutex_lock(&c_lock); const unsigned v = c_most; pthread_mutex_unlock(&c_lock); return v; }
+static unsigned resets_seen(void) { pthread_mutex_lock(&c_lock); const unsigned v = c_resets; pthread_mutex_unlock(&c_lock); return v; }
+static void s_parallel(void) { uint8_t *p = buffer(5); set_together(2u); for (int i = 0; i < 20 && most_seen() < 2u; ++i) CHECK(sm8845_ufs_read_blocks(WIN_FIRST, 256u, p) == 0, "read"); CHECK(most_seen() >= 2u, "one command at a time"); CHECK(resets_seen() == 0u, "%u resets", resets_seen()); }
+static void s_parallel_write(void) { uint8_t *p = buffer(5); set_together(2u); for (int i = 0; i < 20 && most_seen() < 2u; ++i) CHECK(sm8845_ufs_write_blocks(WIN_FIRST, 256u, p, 0) == 0, "write"); CHECK(most_seen() >= 2u, "one command at a time"); CHECK(resets_seen() == 0u, "%u resets", resets_seen()); }
 static int coherent_now(void) { for (int i = 0; i < 200 && ctl("opd_ufs_coherent", false, 0) == 0; ++i) real_sleep(10000000); return ctl("opd_ufs_coherent", false, 0); }     // decided by the start thread
 static void s_coherent(void) {  // used only with a controller that looks into the caches, for writes only when that was seen too; may be switched under load
     const bool full = c_coherent && !c_half; const int now = coherent_now(); CHECK((now == 1) == full, "coherent=%d with a controller that is %scoherent", now, full ? "" : "not ");
